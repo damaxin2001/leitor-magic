@@ -1,0 +1,2 @@
+# leitor-magic
+mtg leitor
