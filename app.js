@@ -7,6 +7,7 @@ const LIB_OCR = CDN + 'tesseract.js@7.0.0/dist/tesseract.min.js';
 const LIB_XLSX = CDN + 'exceljs@4.4.0/dist/exceljs.min.js';
 const API = 'https://api.scryfall.com';
 const DIA = 864e5;
+const VERSAO = 2;
 
 const $ = id => document.getElementById(id);
 const espera = ms => new Promise(r => setTimeout(r, ms));
@@ -38,34 +39,67 @@ const prefs = {
 };
 
 /* ───────────── Base de dados local ───────────── */
+/* As cartas ficam na base 'leitor-cartas', tal como na versão 1: os registos antigos não são
+   convertidos nem mexidos. Os nomes das listas ficam à parte, em 'leitor-listas'.
+   Não mudar estes nomes nem as chaves: é isso que faz as atualizações manterem os dados. */
 const bd = {
-  db: null,
-  abrir() {
-    return new Promise((ok, falha) => {
-      const p = indexedDB.open('leitor-cartas', 1);
-      p.onupgradeneeded = () => p.result.createObjectStore('cartas', { keyPath: 'chave' });
-      p.onsuccess = () => { bd.db = p.result; ok(); };
-      p.onerror = () => falha(p.error);
-    });
+  db: null, dbl: null,
+  _abre: (nome, loja, chave) => new Promise((ok, falha) => {
+    const p = indexedDB.open(nome, 1);
+    p.onupgradeneeded = () => p.result.createObjectStore(loja, { keyPath: chave });
+    p.onsuccess = () => ok(p.result);
+    p.onerror = () => falha(p.error);
+  }),
+  async abrir() {
+    bd.db = await bd._abre('leitor-cartas', 'cartas', 'chave');
+    bd.dbl = await bd._abre('leitor-listas', 'listas', 'id');
   },
-  op(modo, fn) {
-    if (!bd.db) return Promise.resolve();
+  op(modo, fn, loja = 'cartas') {
+    const db = loja === 'cartas' ? bd.db : bd.dbl;
+    if (!db) return Promise.resolve();
     return new Promise((ok, falha) => {
-      const t = bd.db.transaction('cartas', modo);
-      const r = fn(t.objectStore('cartas'));
+      const t = db.transaction(loja, modo);
+      const r = fn(t.objectStore(loja));
       t.oncomplete = () => ok(r?.result);
       t.onerror = t.onabort = () => falha(t.error);
     });
   },
   todas: () => bd.op('readonly', s => s.getAll()),
+  listas: () => bd.op('readonly', s => s.getAll(), 'listas'),
   guardar: (...cs) => bd.op('readwrite', s => { cs.forEach(c => s.put(c)); }).catch(semEspaco),
   apagar: chave => bd.op('readwrite', s => { s.delete(chave); }).catch(semEspaco),
+  /** Apaga e grava na mesma transação: ou fica tudo feito, ou não muda nada. */
+  troca: (fora, dentro) => bd.op('readwrite', s => { fora.forEach(k => s.delete(k)); dentro.forEach(c => s.put(c)); }),
+  guardarLista: l => bd.op('readwrite', s => { s.put(l); }, 'listas').catch(semEspaco),
+  apagarLista: id => bd.op('readwrite', s => { s.delete(id); }, 'listas').catch(semEspaco),
 };
 function semEspaco(e) { estado('Não consegui guardar neste iPad: ' + (e?.message || e) + '. Exporta já para Excel.'); }
 
 /* chave → { chave,set,num,lang,foil,qtd,nome,setNome,raridade,img,imgG,precos,precoEm,criada,mexida,sid,cm,sf,pendente } */
 const cartas = new Map();
-const chaveDe = (set, num, foil, lang) => [set, num, foil ? 'f' : 'n', lang].join('|').toLowerCase();
+/* A lista principal usa a chave da versão 1; as outras têm o id da lista à frente. */
+const PRINCIPAL = 'principal';
+const chaveDe = (set, num, foil, lang, lista = atual) =>
+  (lista === PRINCIPAL ? '' : lista + '::') + [set, num, foil ? 'f' : 'n', lang].join('|').toLowerCase();
+
+const listas = new Map([[PRINCIPAL, { id: PRINCIPAL, nome: 'Coleção', criada: 0 }]]);
+let atual = PRINCIPAL;
+const listaDe = c => c.lista || PRINCIPAL;
+const cartasDe = (id = atual) => [...cartas.values()].filter(c => listaDe(c) === id);
+const nomeLista = (id = atual) => listas.get(id)?.nome || '';
+const conta = l => l.reduce((n, c) => n + c.qtd, 0);
+/** Nome válido também como nome de folha do Excel. */
+const limpaNome = t => String(t).replace(/[[\]:*?/\\]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^'+|'+$/g, '').slice(0, 31).trim();
+const porNome = n => [...listas.values()].find(l => l.nome.toLowerCase() === n.toLowerCase());
+async function criaLista(nome) {
+  const l = { id: 'l' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), nome, criada: Date.now() };
+  listas.set(l.id, l); await bd.guardarLista(l);
+  return l.id;
+}
+function abreLista(id) {
+  atual = listas.has(id) ? id : PRINCIPAL; prefs.set('lista', atual);
+  limite = 150; escolhidas.clear(); $('rolar').scrollTop = 0; mostraLeitura(''); desenha();
+}
 const precoDe = c => {
   const p = c.precos || {}, v = c.foil ? p.eur_foil : p.eur;
   return v == null ? null : Number(v);
@@ -126,7 +160,8 @@ function dadosDe(s) {
     set: s.set.toUpperCase(), num: s.collector_number, nome: s.name, setNome: s.set_name,
     raridade: s.rarity, img: im.small || '', imgG: im.normal || '',
     precos: { eur: s.prices?.eur ?? null, eur_foil: s.prices?.eur_foil ?? null }, precoEm: Date.now(),
-    acab: s.finishes || [], sid: s.id, cm: s.purchase_uris?.cardmarket || '', sf: s.scryfall_uri || '', pendente: false,
+    acab: s.finishes || [], tipo: s.type_line ?? s.card_faces?.[0]?.type_line ?? '', custo: s.mana_cost || s.card_faces?.[0]?.mana_cost || '',
+    vm: s.cmc ?? s.card_faces?.[0]?.cmc ?? 0, cores: (s.color_identity || []).join(''), sid: s.id, cm: s.purchase_uris?.cardmarket || '', sf: s.scryfall_uri || '', pendente: false,
   };
 }
 const acertaFoil = (dados, foil) => {
@@ -136,11 +171,16 @@ const acertaFoil = (dados, foil) => {
 };
 
 /* ───────────── Lista ───────────── */
-function junta(dados, { foil = false, lang = 'EN', qtd = 1 } = {}) {
+/** Só o que descreve a carta, sem quantidade, lista ou datas. */
+function soDados(c) {
+  const { chave: _c, qtd: _q, foil: _f, lang: _l, criada: _d, mexida: _m, lista: _i, ...so } = c;
+  return so;
+}
+function junta(dados, { foil = false, lang = 'EN', qtd = 1, lista = atual } = {}) {
   foil = acertaFoil(dados, foil);
-  const chave = chaveDe(dados.set, dados.num, foil, lang), agora = Date.now();
-  const c = cartas.get(chave) || { chave, foil, lang, qtd: 0, criada: agora };
-  Object.assign(c, dados, { qtd: c.qtd + qtd, mexida: agora });
+  const chave = chaveDe(dados.set, dados.num, foil, lang, lista), agora = Date.now();
+  const c = cartas.get(chave) || { chave, foil, lang, lista, qtd: 0, criada: agora };
+  Object.assign(c, soDados(dados), { qtd: c.qtd + qtd, mexida: agora });
   cartas.set(chave, c);
   bd.guardar(c);
   desenha(chave);
@@ -154,10 +194,11 @@ function mudaQtd(chave, d) {
   desenha();
 }
 
-let limite = 150, soRep = false;
+let limite = 150, soRep = false, escolher = false;
+const escolhidas = new Set();
 function visiveis() {
   const f = $('filtro').value.trim().toLowerCase();
-  const l = [...cartas.values()].filter(c => (!soRep || c.qtd > 1) &&
+  const l = cartasDe().filter(c => (!soRep || c.qtd > 1) &&
     (!f || `${c.nome} ${c.set} ${c.num} ${c.setNome} ${c.foil ? 'foil' : ''}`.toLowerCase().includes(f)));
   const por = {
     recente: (a, b) => b.mexida - a.mexida,
@@ -170,28 +211,54 @@ function visiveis() {
 }
 function desenha(nova) {
   let n = 0, rep = 0, valor = 0, sem = 0;
-  for (const c of cartas.values()) {
+  for (const k of escolhidas) if (!cartas.has(k)) escolhidas.delete(k);
+  const minhas = cartasDe(), outras = noutras();
+  for (const c of minhas) {
     const p = precoDe(c);
     n += c.qtd; rep += c.qtd - 1;
     if (p == null) sem++; else valor += p * c.qtd;
   }
-  $('tCartas').textContent = n; $('tDif').textContent = cartas.size; $('tRep').textContent = rep;
+  $('tCartas').textContent = n; $('tDif').textContent = minhas.length; $('tRep').textContent = rep;
   $('tValor').textContent = euro(valor);
   $('tNota').textContent = sem ? `valor total, ${sem} sem preço` : 'valor total';
   const l = visiveis();
-  $('linhas').replaceChildren(...(l.length ? l.slice(0, limite).map(c => linha(c, c.chave === nova)) : [
-    el('p', { class: 'vazio' }, cartas.size ? 'Nenhuma carta corresponde a esta procura.' : 'Ainda não há cartas. Liga a câmara e passa a primeira, ou importa a lista que já tens em Excel ou CSV.')]));
+  $('linhas').replaceChildren(...(l.length ? l.slice(0, limite).map(c => linha(c, c.chave === nova, outras)) : [
+    el('p', { class: 'vazio' }, minhas.length ? 'Nenhuma carta corresponde a esta procura.' : atual === PRINCIPAL ? 'Ainda não há cartas. Liga a câmara e passa a primeira, ou importa em Mais a lista que já tens em Excel ou CSV.'
+      : `A lista ${nomeLista()} está vazia. Liga a câmara e passa as cartas, ou abre outra lista, toca em Escolher e copia ou move para aqui as que já tens.`)]));
   $('mais').hidden = l.length <= limite;
+  $('separadores').replaceChildren(...[...listas.values()].map(x => el('button', { class: 'sep', 'aria-pressed': String(x.id === atual), onclick: () => abreLista(x.id) },
+    x.nome, el('span', {}, String(conta(cartasDe(x.id)))))), el('button', { class: 'sep nova', id: 'bNovaLista', onclick: novaLista }, '+ Nova lista'));
+  $('barraEsc').hidden = !escolher;
+  if (escolher) {
+    $('eTxt').textContent = escolhidas.size === 1 ? '1 escolhida' : `${escolhidas.size} escolhidas`;
+    $('eCopiar').disabled = $('eMover').disabled = !escolhidas.size;
+  }
+  $('bEscolher').setAttribute('aria-pressed', String(escolher)); $('bEscolher').classList.toggle('cheio', escolher);
 }
+/** nome da carta → { id da lista: quantidade } */
+function noutras() {
+  const m = new Map();
+  for (const c of cartas.values()) {
+    if (c.pendente) continue;
+    const o = m.get(c.nome) || {}; o[listaDe(c)] = (o[listaDe(c)] || 0) + c.qtd; m.set(c.nome, o);
+  }
+  return m;
+}
+const textoOutras = (c, m) => c.pendente ? '' : Object.entries(m.get(c.nome) || {}).filter(([id]) => id !== listaDe(c)).map(([id, n]) => `${nomeLista(id)}: ${n}`).join(', ');
 const imagem = (src, alt = '') => src ? el('img', { src, alt, loading: 'lazy' }) : el('span', { class: 'semimg' });
-function linha(c, nova) {
-  const p = precoDe(c);
-  return el('div', { class: 'carta' + (nova ? ' nova' : '') },
-    el('button', { class: 'quem', onclick: () => abreFicha(c.chave) }, imagem(c.img),
+function linha(c, nova, outras) {
+  const p = precoDe(c), tambem = textoOutras(c, outras), sel = escolhidas.has(c.chave);
+  return el('div', { class: 'carta' + (nova ? ' nova' : '') + (escolher && sel ? ' sel' : '') },
+    el('button', { class: 'quem', ...(escolher && { 'aria-pressed': String(sel) }), onclick: () => {
+      if (!escolher) return abreFicha(c.chave);
+      if (!escolhidas.delete(c.chave)) escolhidas.add(c.chave);
+      desenha();
+    } }, escolher ? el('span', { class: 'visto', 'aria-hidden': 'true' }, sel ? '✓' : '') : null, imagem(c.img),
       el('span', {}, el('span', { class: 'nome' }, c.nome),
         el('span', { class: 'id' }, `${c.set} ${c.num} · ${c.lang}`,
           c.foil ? el('span', { class: 'tag' }, 'Foil') : null,
-          c.qtd > 1 ? el('span', { class: 'tag rep' }, c.qtd === 2 ? '1 repetida' : `${c.qtd - 1} repetidas`) : null))),
+          c.qtd > 1 ? el('span', { class: 'tag rep' }, c.qtd === 2 ? '1 repetida' : `${c.qtd - 1} repetidas`) : null),
+        tambem ? el('span', { class: 'outras' }, 'Também em ' + tambem) : null)),
     el('div', { class: 'qtd' },
       el('button', { ariaLabel: 'Tirar uma ' + c.nome, onclick: () => c.qtd > 1 ? mudaQtd(c.chave, -1) : confirmaApagar(c) }, '−'),
       el('output', {}, String(c.qtd)),
@@ -238,7 +305,7 @@ function abreFicha(chave) {
       ...info('Preço normal', euro(c.precos?.eur == null ? null : Number(c.precos.eur))),
       ...info('Preço foil', euro(c.precos?.eur_foil == null ? null : Number(c.precos.eur_foil))),
       ...info('Atualizado', c.precoEm ? new Date(c.precoEm).toLocaleString('pt-PT', { dateStyle: 'short', timeStyle: 'short' }) : 'nunca'),
-      ...(iguais.length ? info('Outras versões', iguais.map(o => `${o.qtd}× ${o.set} ${o.num}${o.foil ? ' foil' : ''} ${o.lang}`).join(', ')) : [])),
+      ...(iguais.length ? info('Outras versões', iguais.map(o => `${o.qtd}× ${o.set} ${o.num}${o.foil ? ' foil' : ''} ${o.lang}${listas.size > 1 ? ` (${nomeLista(listaDe(o))})` : ''}`).join(', ')) : [])),
     el('p', { style: 'margin-bottom:14px;display:flex;gap:4px 20px;flex-wrap:wrap' }, lig(c.cm, 'Ver no Cardmarket'), lig(c.sf, 'Ver no Scryfall')),
     el('div', { class: 'campos' },
       campo('fSet', 'ID da coleção', el('input', { value: c.set, autocapitalize: 'characters' })),
@@ -260,10 +327,10 @@ $('fGuardar').onclick = async () => {
     catch { $('fErro').textContent = 'Sem ligação ao Scryfall. Tenta outra vez.'; return; }
     if (!dados) { $('fErro').textContent = `Não existe a carta ${set} ${num}.`; return; }
   }
-  const { chave: _c, qtd: _q, foil: _f, lang: _l, criada: _d, mexida: _m, ...so } = dados;
+  const so = soDados(dados);
   const foilOk = acertaFoil(so, foil);
   cartas.delete(c.chave); await bd.apagar(c.chave);
-  const nova = junta(so, { foil: foilOk, lang, qtd });
+  const nova = junta(so, { foil: foilOk, lang, qtd, lista: listaDe(c) });
   nova.criada = Math.min(nova.criada, c.criada); bd.guardar(nova);
   $('dFicha').close();
   if (foilOk !== foil) estado(foil ? 'Esta carta não existe em foil, ficou como normal.' : 'Esta carta só existe em foil, ficou como foil.', 6000);
@@ -287,7 +354,7 @@ $('mForm').onsubmit = async ev => {
     $('mEstado').textContent = l.length ? `Toca na versão que tens${foilLigado() ? ' (vai entrar como foil)' : ''}.` : 'Não encontrei nenhuma carta com esse nome.';
     $('achados').replaceChildren(...l.slice(0, 80).map(s => {
       const d = dadosDe(s);
-      return el('button', { onclick: () => { const c = junta(d, { foil: foilLigado() }); $('mEstado').textContent = `${c.nome} (${c.set} ${c.num}) na lista: ${c.qtd}.`; } },
+      return el('button', { onclick: () => { const c = junta(d, { foil: foilLigado() }); $('mEstado').textContent = `${c.nome} (${c.set} ${c.num}) em ${nomeLista()}: ${c.qtd}.`; } },
         imagem(d.img, d.nome), el('b', {}, `${d.set} ${d.num}`), d.nome, el('br'), euro(d.precos.eur == null ? null : Number(d.precos.eur)));
     }));
   } catch { $('mEstado').textContent = 'Sem ligação ao Scryfall. Tenta outra vez.'; }
@@ -297,7 +364,7 @@ $('mForm').onsubmit = async ev => {
 let aAtualizar = false;
 async function atualizaPrecos(avisar) {
   if (aAtualizar) return;
-  const velhas = [...cartas.values()].filter(c => c.pendente || Date.now() - (c.precoEm || 0) > DIA);
+  const velhas = [...cartas.values()].filter(c => c.pendente || c.tipo === undefined || Date.now() - (c.precoEm || 0) > DIA);
   if (!velhas.length) { if (avisar) estado('Os preços já são de hoje. O Scryfall só os muda uma vez por dia.', 6000); return; }
   aAtualizar = true;
   let feitas = 0, falhou = 0;
@@ -308,12 +375,14 @@ async function atualizaPrecos(avisar) {
       const r = await pedido('/cards/collection', { pausa: 550, corpo: { identifiers: lote.map(c => c.sid ? { id: c.sid } : { set: c.set.toLowerCase(), collector_number: c.num }) } });
       const por = new Map();
       for (const s of r?.data || []) { por.set(s.id, s); por.set(`${s.set}|${s.collector_number}`.toLowerCase(), s); }
-      for (const c of lote) {
+      for (const { chave } of lote) {
+        const c = cartas.get(chave);  // pode ter mudado entretanto
+        if (!c) continue;
         const s = por.get(c.sid) || por.get(`${c.set}|${c.num}`.toLowerCase());
-        if (!s || !cartas.has(c.chave)) { if (!s) falhou++; continue; }
+        if (!s) { falhou++; continue; }
         const d = dadosDe(s);
         if (c.pendente && acertaFoil(d, c.foil) !== c.foil) {  // só agora se sabe que acabamentos existem
-          cartas.delete(c.chave); await bd.apagar(c.chave); junta(d, { foil: c.foil, lang: c.lang, qtd: c.qtd });
+          cartas.delete(c.chave); await bd.apagar(c.chave); junta(d, { foil: c.foil, lang: c.lang, qtd: c.qtd, lista: listaDe(c) });
         } else { Object.assign(c, d); await bd.guardar(c); }
         feitas++;
       }
@@ -323,33 +392,41 @@ async function atualizaPrecos(avisar) {
   aAtualizar = false;
   desenha();
 }
-$('bPrecos').onclick = () => atualizaPrecos(true);
+$('bPrecos').onclick = () => { $('dMais').close(); atualizaPrecos(true); };
 
 /* ───────────── Excel ───────────── */
 const RAR = { common: 'Comum', uncommon: 'Incomum', rare: 'Rara', mythic: 'Mítica', special: 'Especial', bonus: 'Bónus' };
-async function fazExcel() {
-  await carregaLib(LIB_XLSX);
-  const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet('Coleção', { views: [{ state: 'frozen', ySplit: 1 }] });
+const CORES = { W: 'Branco', U: 'Azul', B: 'Preto', R: 'Vermelho', G: 'Verde' };
+/** Uma folha por lista. As colunas A a O são as da versão 1. */
+function folha(wb, titulo, tabela, l, outras) {
+  const ws = wb.addWorksheet(titulo, { views: [{ state: 'frozen', ySplit: 1 }] });
   const cols = [['ID da coleção', 14], ['Número', 10], ['Nome', 36], ['Coleção', 30], ['Raridade', 12], ['Idioma', 9], ['Foil', 8],
-    ['Quantidade', 13], ['Repetidas', 12], ['Preço (€)', 12], ['Total (€)', 12], ['Preço de', 12], ['Adicionada', 12], ['Cardmarket', 14], ['Scryfall ID', 38]];
-  const l = [...cartas.values()].sort((a, b) => a.set.localeCompare(b.set) || a.num.localeCompare(b.num, 'pt', { numeric: true }));
+    ['Quantidade', 13], ['Repetidas', 12], ['Preço (€)', 12], ['Total (€)', 12], ['Preço de', 12], ['Adicionada', 12], ['Cardmarket', 14], ['Scryfall ID', 38],
+    ['Tipo', 34], ['Custo de mana', 16], ['Valor de mana', 15], ['Cores', 18], ['Noutras listas', 26]];
+  l.sort((a, b) => a.set.localeCompare(b.set) || a.num.localeCompare(b.num, 'pt', { numeric: true }));
   const dia = t => { if (!t) return null; const d = new Date(t); return new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())); };
   const rows = l.map((c, i) => {
     const n = i + 2, p = precoDe(c);
     return [c.set, /^\d+$/.test(c.num) ? Number(c.num) : c.num, c.nome, c.setNome || '', RAR[c.raridade] || c.raridade || '', c.lang, c.foil ? 'Sim' : 'Não', c.qtd,
       { formula: `H${n}-1`, result: c.qtd - 1 }, p, p == null ? null : { formula: `H${n}*J${n}`, result: Math.round(p * c.qtd * 100) / 100 },
-      dia(c.precoEm), dia(c.criada), /^https:\/\//.test(c.cm || '') ? { text: 'Abrir', hyperlink: c.cm } : null, c.sid || ''];
+      dia(c.precoEm), dia(c.criada), /^https:\/\//.test(c.cm || '') ? { text: 'Abrir', hyperlink: c.cm } : null, c.sid || '',
+      c.tipo || '', c.custo || '', c.vm ?? null, [...(c.cores || '')].map(x => CORES[x]).join(', '), textoOutras(c, outras)];
   });
   const total = f => l.reduce((s, c) => s + f(c), 0);
-  const soma = { 'Quantidade': total(c => c.qtd), 'Repetidas': total(c => c.qtd - 1), 'Total (€)': Math.round(total(c => (precoDe(c) ?? 0) * c.qtd) * 100) / 100 };
-  wb.calcProperties.fullCalcOnLoad = true;
+  const soma = { 'Quantidade': conta(l), 'Repetidas': total(c => c.qtd - 1), 'Total (€)': Math.round(total(c => (precoDe(c) ?? 0) * c.qtd) * 100) / 100 };
   ws.addTable({
-    name: 'Colecao', ref: 'A1', headerRow: true, totalsRow: true, style: { theme: 'TableStyleMedium4', showRowStripes: true },
+    name: tabela, ref: 'A1', headerRow: true, totalsRow: true, style: { theme: 'TableStyleMedium4', showRowStripes: true },
     columns: cols.map(([name], i) => ({ name, filterButton: true, ...(i === 0 && { totalsRowLabel: 'Total' }), ...(name in soma && { totalsRowFunction: 'sum', totalsRowResult: soma[name] }) })), rows,
   });
   cols.forEach(([, w], i) => { ws.getColumn(i + 1).width = w; });
   ['J', 'K'].forEach(c => { ws.getColumn(c).numFmt = '#,##0.00 "€"'; });
   ['L', 'M'].forEach(c => { ws.getColumn(c).numFmt = 'dd/mm/yyyy'; });
+}
+async function fazExcel() {
+  await carregaLib(LIB_XLSX);
+  const wb = new ExcelJS.Workbook(), outras = noutras();
+  wb.calcProperties.fullCalcOnLoad = true;
+  [...listas.values()].map(x => [x, cartasDe(x.id)]).filter(([, l]) => l.length).forEach(([x, l], i) => folha(wb, x.nome, i ? 'Lista' + (i + 1) : 'Colecao', l, outras));
   const buf = await wb.xlsx.writeBuffer();
   const d = new Date(), z = n => String(n).padStart(2, '0');
   return new File([buf], `Cartas Magic ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}.xlsx`, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
@@ -362,11 +439,11 @@ $('bExcel').onclick = async () => {
   estado('');
   // A partilha tem de sair de um toque, por isso há um segundo botão
   const url = URL.createObjectURL(f), pode = navigator.canShare?.({ files: [f] });
-  $('gTit').textContent = 'Excel pronto'; $('gTxt').textContent = `${f.name}, com ${cartas.size} linhas.`;
+  $('gTit').textContent = 'Excel pronto'; $('gTxt').textContent = `${f.name}, com ${conta([...cartas.values()])} cartas em ${listas.size === 1 ? '1 lista' : listas.size + ' listas, uma folha para cada'}. Serve também de cópia de segurança: Mais › Importar repõe tudo.`;
   const d = $('dGeral');
   $('gPe').replaceChildren(el('button', { class: 'btn', onclick: () => d.close() }, 'Fechar'),
-    el('a', { class: 'btn', id: 'xDesc', href: url, download: f.name, style: 'display:inline-flex;align-items:center;text-decoration:none' }, 'Descarregar'),
-    ...(pode ? [el('button', { class: 'btn cheio', onclick: () => navigator.share({ files: [f] }).then(() => d.close(), () => {}) }, 'Guardar ou abrir no Excel')] : []));
+    el('a', { class: 'btn', id: 'xDesc', onclick: () => prefs.set('copia', Date.now()), href: url, download: f.name, style: 'display:inline-flex;align-items:center;text-decoration:none' }, 'Descarregar'),
+    ...(pode ? [el('button', { class: 'btn cheio', onclick: () => navigator.share({ files: [f] }).then(() => { prefs.set('copia', Date.now()); d.close(); }, () => {}) }, 'Guardar ou abrir no Excel')] : []));
   d.onclose = () => setTimeout(() => URL.revokeObjectURL(url), 30000);
   d.showModal();
 };
@@ -394,47 +471,196 @@ function leCSV(t) {
   return ls;
 }
 const CODLING = { english: 'EN', ingles: 'EN', portuguese: 'PT', portugues: 'PT', spanish: 'ES', espanhol: 'ES', french: 'FR', frances: 'FR', german: 'DE', alemao: 'DE', italian: 'IT', italiano: 'IT', japanese: 'JA', japones: 'JA' };
-$('bImportar').onclick = () => $('ficheiro').click();
+$('bImportar').onclick = () => { $('ficheiro').click(); $('dMais').close(); };
+/** Linhas de uma folha → cartas, ou null se não tiver as colunas do ID e do número. */
+function leFolha(ls) {
+  let hi = -1, ix;
+  for (let i = 0; i < Math.min(ls.length, 15) && hi < 0; i++) {
+    const h = ls[i].map(simples), acha = k => { for (const n of CAB[k]) { const j = h.indexOf(n); if (j >= 0) return j; } return -1; };
+    const t = Object.fromEntries(Object.keys(CAB).map(k => [k, acha(k)]));
+    if (t.set >= 0 && t.num >= 0) { hi = i; ix = t; }
+  }
+  if (hi < 0) return null;
+  return ls.slice(hi + 1).map(r => {
+    const v = k => ix[k] < 0 ? '' : String(r[ix[k]] ?? '').trim();
+    const lg = v('lang');
+    return { set: v('set').toUpperCase(), num: v('num').replace(/^#/, '').replace(/\.0$/, '').replace(/^0+(?=\d)/, ''), qtd: v('qtd') === '' ? 1 : parseInt(v('qtd'), 10) || 0,
+      foil: /^(sim|s|yes|y|true|verdadeiro|1|foil|etched)$/i.test(v('foil')), lang: CODLING[simples(lg)] || (/^[a-z]{2,3}$/i.test(lg) ? lg.toUpperCase() : 'EN'), nome: v('nome') };
+  }).filter(x => /^[A-Z0-9]{2,6}$/.test(x.set) && x.num && x.qtd > 0);
+}
+/** Põe cartas importadas numa lista. Com trocar, o que lá estava sai. */
+async function poeNaLista(novas, lista, trocar) {
+  const agora = Date.now(), antigas = new Map(cartasDe(lista).map(c => [c.chave, c])), dentro = new Map();
+  for (const x of novas) {
+    const chave = chaveDe(x.set, x.num, x.foil, x.lang, lista), velha = antigas.get(chave);
+    const c = dentro.get(chave) || (velha ? { ...velha, qtd: trocar ? 0 : velha.qtd } :
+      { chave, lista, set: x.set, num: x.num, foil: x.foil, lang: x.lang, qtd: 0, nome: x.nome || `${x.set} ${x.num}`, setNome: colecoes.get(x.set) || '', criada: agora, mexida: agora, pendente: true });
+    c.qtd += x.qtd; dentro.set(chave, c);
+  }
+  const fora = trocar ? [...antigas.keys()].filter(k => !dentro.has(k)) : [];
+  await bd.troca(fora, [...dentro.values()]);
+  fora.forEach(k => cartas.delete(k)); dentro.forEach((c, k) => cartas.set(k, c));
+}
 $('ficheiro').onchange = async ev => {
   const f = ev.target.files[0]; ev.target.value = '';
   if (!f) return;
   try {
-    let ls;
-    if (/\.csv$/i.test(f.name)) ls = leCSV(await f.text());
+    let folhas;
+    if (/\.csv$/i.test(f.name)) folhas = [[limpaNome(f.name.replace(/\.csv$/i, '')), leCSV(await f.text())]];
     else {
       await carregaLib(LIB_XLSX);
       const wb = new ExcelJS.Workbook(); await wb.xlsx.load(await f.arrayBuffer());
-      ls = [];
-      wb.worksheets[0].eachRow(r => { const v = []; for (let i = 1; i <= r.cellCount; i++) { const c = r.getCell(i).value; v.push(c && typeof c === 'object' && !(c instanceof Date) ? c.result ?? c.text ?? c.richText?.map(x => x.text).join('') ?? '' : c ?? ''); } ls.push(v); });
+      folhas = wb.worksheets.map(ws => {
+        const ls = [];
+        ws.eachRow(r => { const v = []; for (let i = 1; i <= r.cellCount; i++) { const c = r.getCell(i).value; v.push(c && typeof c === 'object' && !(c instanceof Date) ? c.result ?? c.text ?? c.richText?.map(x => x.text).join('') ?? '' : c ?? ''); } ls.push(v); });
+        return [ws.name, ls];
+      });
     }
-    let hi = -1, ix;
-    for (let i = 0; i < Math.min(ls.length, 15) && hi < 0; i++) {
-      const h = ls[i].map(simples), acha = k => { for (const n of CAB[k]) { const j = h.indexOf(n); if (j >= 0) return j; } return -1; };
-      const t = Object.fromEntries(Object.keys(CAB).map(k => [k, acha(k)]));
-      if (t.set >= 0 && t.num >= 0) { hi = i; ix = t; }
+    folhas = folhas.map(([nome, ls]) => [nome, leFolha(ls)]).filter(([, l]) => l);
+    if (!folhas.length) return estado('Este ficheiro não tem uma coluna com o ID da coleção e outra com o número da carta.', 9000);
+    folhas = folhas.filter(([, l]) => l.length);
+    if (!folhas.length) return estado('Não encontrei cartas neste ficheiro.', 6000);
+    if (folhas.length > 1) {
+      const texto = folhas.map(([n, l]) => `${n} (${conta(l)})`).join(', ');
+      if (!await pergunta(`Repor ${folhas.length} listas?`, `O ficheiro tem: ${texto}. As listas com o mesmo nome ficam iguais às do ficheiro. As outras não mudam.`, [['Cancelar', false], ['Repor', true, 'cheio']])) return;
+      if (!folhas.some(([n]) => porNome(n)?.id === PRINCIPAL) && !cartasDe(PRINCIPAL).length) await mudaNome(PRINCIPAL, folhas[0][0]);
+      for (const [n, l] of folhas) await poeNaLista(l, porNome(n)?.id || await criaLista(n), true);
+    } else {
+      const [nome, l] = folhas[0];
+      let modo = 'juntar';
+      if (cartasDe().length) modo = await pergunta(`Importar ${conta(l)} cartas`, `Onde queres pôr estas cartas? A lista aberta é ${nomeLista()}.`, [['Cancelar', null], ['Trocar a lista toda', 'trocar'], ['Somar à lista', 'juntar'], ['Criar lista nova', 'nova', 'cheio']]);
+      if (!modo) return;
+      if (modo === 'nova') {
+        const n = await pedeNome('Nome da lista nova', porNome(nome) ? '' : limpaNome(nome));
+        if (!n) return;
+        const id = await criaLista(n); await poeNaLista(l, id, true); abreLista(id);
+      } else await poeNaLista(l, atual, modo === 'trocar');
     }
-    if (hi < 0) return estado('Este ficheiro não tem uma coluna com o ID da coleção e outra com o número da carta.', 9000);
-    const novas = ls.slice(hi + 1).map(r => {
-      const v = k => ix[k] < 0 ? '' : String(r[ix[k]] ?? '').trim();
-      const lg = v('lang');
-      return { set: v('set').toUpperCase(), num: v('num').replace(/^#/, '').replace(/\.0$/, '').replace(/^0+(?=\d)/, ''), qtd: v('qtd') === '' ? 1 : parseInt(v('qtd'), 10) || 0,
-        foil: /^(sim|s|yes|y|true|verdadeiro|1|foil|etched)$/i.test(v('foil')), lang: CODLING[simples(lg)] || (/^[a-z]{2,3}$/i.test(lg) ? lg.toUpperCase() : 'EN'), nome: v('nome') };
-    }).filter(x => /^[A-Z0-9]{2,6}$/.test(x.set) && x.num && x.qtd > 0);
-    if (!novas.length) return estado('Não encontrei cartas neste ficheiro.', 6000);
-    let modo = 'juntar';
-    if (cartas.size) modo = await pergunta(`Importar ${novas.length} linhas`, 'Queres somar às cartas que já tens ou trocar a lista toda pela do ficheiro?', [['Cancelar', null], ['Trocar tudo', 'trocar'], ['Somar', 'juntar', 'cheio']]);
-    if (!modo) return;
-    if (modo === 'trocar') { cartas.clear(); await bd.op('readwrite', s => { s.clear(); }); }
-    const agora = Date.now(), mexidas = new Set();
-    for (const x of novas) {
-      const chave = chaveDe(x.set, x.num, x.foil, x.lang);
-      const c = cartas.get(chave) || { chave, set: x.set, num: x.num, foil: x.foil, lang: x.lang, qtd: 0, nome: x.nome || `${x.set} ${x.num}`, setNome: colecoes.get(x.set) || '', criada: agora, mexida: agora, pendente: true };
-      c.qtd += x.qtd; cartas.set(chave, c); mexidas.add(c);
-    }
-    await bd.guardar(...mexidas);
     desenha();
     atualizaPrecos();
-  } catch (e) { estado('Não consegui ler o ficheiro: ' + e.message, 9000); }
+  } catch (e) { desenha(); estado('Não consegui importar o ficheiro: ' + e.message, 9000); }
+};
+
+/* ───────────── Listas ───────────── */
+/** Pede um nome de lista que ainda não exista. null = cancelado. */
+function pedeNome(tit, valor = '', id = null) {
+  const d = $('dNome');
+  $('nTit').textContent = tit; $('nTxt').value = valor; $('nErro').textContent = '';
+  return new Promise(ok => {
+    let r = null;
+    $('nForm').onsubmit = ev => {
+      ev.preventDefault();
+      const n = limpaNome($('nTxt').value), ja = porNome(n);
+      if (!n) { $('nErro').textContent = 'Escreve um nome.'; return; }
+      if (/^history$/i.test(n)) { $('nErro').textContent = 'O Excel não aceita este nome. Escolhe outro.'; return; }
+      if (ja && ja.id !== id) { $('nErro').textContent = 'Já tens uma lista com esse nome.'; return; }
+      r = n; d.close();
+    };
+    d.onclose = () => ok(r);
+    d.showModal(); $('nTxt').select();
+  });
+}
+async function mudaNome(id, nome) { const l = listas.get(id); l.nome = nome; await bd.guardarLista(l); }
+async function novaLista() {
+  const n = await pedeNome('Nova lista', `Deck ${listas.size}`);
+  if (n) abreLista(await criaLista(n));
+}
+$('bNome').onclick = async () => {
+  $('dMais').close();
+  const n = await pedeNome('Mudar o nome da lista', nomeLista(), atual);
+  if (n) { await mudaNome(atual, n); mostraLeitura(''); desenha(); }
+};
+$('bApagarLista').onclick = async () => {
+  $('dMais').close();
+  const id = atual, l = cartasDe(id), n = conta(l), pr = nomeLista(PRINCIPAL);
+  const ops = [['Cancelar', null], ['Apagar com as cartas', 'apagar', 'perigo'], ...(n ? [[`Passar as cartas para ${pr}`, 'passar', 'cheio']] : [])];
+  const que = await pergunta(`Apagar a lista ${nomeLista(id)}?`, n ? `Tem ${n} ${n === 1 ? 'carta' : 'cartas'}. Se as apagares, só voltam a partir de um Excel que tenhas guardado.` : 'Está vazia.', n ? ops : [ops[0], ['Apagar', 'apagar', 'cheio']]);
+  if (!que) return;
+  try {
+    if (que === 'passar') await transfere(l, PRINCIPAL, true, true);
+    else { await bd.troca(l.map(c => c.chave), []); l.forEach(c => cartas.delete(c.chave)); }
+  } catch (e) { return semEspaco(e); }
+  listas.delete(id); await bd.apagarLista(id);
+  abreLista(PRINCIPAL);
+};
+/** Copia ou move cartas para outra lista: uma cópia de cada, ou todas. */
+async function transfere(l, dest, mover, todas) {
+  const agora = Date.now(), fora = [], dentro = new Map();
+  for (const c of l) {
+    const n = todas ? c.qtd : 1, chave = chaveDe(c.set, c.num, c.foil, c.lang, dest);
+    const d = dentro.get(chave) || { ...(cartas.get(chave) || { ...c, chave, lista: dest, qtd: 0, criada: agora }) };
+    d.qtd += n; d.mexida = agora; dentro.set(chave, d);
+    if (mover) { if (c.qtd > n) dentro.set(c.chave, { ...c, qtd: c.qtd - n }); else fora.push(c.chave); }
+  }
+  await bd.troca(fora, [...dentro.values()]);
+  fora.forEach(k => cartas.delete(k)); dentro.forEach((c, k) => cartas.set(k, c));
+}
+async function mandaEscolhidas(mover) {
+  const l = [...escolhidas].map(k => cartas.get(k)).filter(Boolean), v = mover ? 'Mover' : 'Copiar';
+  if (!l.length) return;
+  let dest = await pergunta(`${v} para que lista?`, mover ? 'As cartas saem desta lista e passam para a outra.' : 'As cartas ficam nas duas listas.',
+    [['Cancelar', null], ...[...listas.values()].filter(x => x.id !== atual).map(x => [x.nome, x.id]), ['Nova lista', '+', 'cheio']]);
+  if (!dest) return;
+  let todas = true;
+  if (l.some(c => c.qtd > 1)) {
+    const r = await pergunta('Quantas cópias?', 'Escolheste cartas de que tens mais do que uma.', [['Cancelar', null], ['Uma de cada', 'uma', 'cheio'], ['Todas as cópias', 'todas']]);
+    if (!r) return;
+    todas = r === 'todas';
+  }
+  if (dest === '+') { const n = await pedeNome('Nova lista', `Deck ${listas.size}`); if (!n) return; dest = await criaLista(n); }
+  try { await transfere(l, dest, mover, todas); } catch (e) { return semEspaco(e); }
+  const n = todas ? conta(l) : l.length;
+  escolher = false; escolhidas.clear(); desenha();
+  estado(`${n} ${n === 1 ? 'carta' : 'cartas'} ${mover ? (n === 1 ? 'movida' : 'movidas') : (n === 1 ? 'copiada' : 'copiadas')} para ${nomeLista(dest)}.`, 6000);
+}
+$('bEscolher').onclick = () => { escolher = !escolher; escolhidas.clear(); desenha(); };
+$('eTudo').onclick = () => { const l = visiveis(), todas = l.every(c => escolhidas.has(c.chave)); l.forEach(c => todas ? escolhidas.delete(c.chave) : escolhidas.add(c.chave)); desenha(); };
+$('eCopiar').onclick = () => mandaEscolhidas(false);
+$('eMover').onclick = () => mandaEscolhidas(true);
+$('bMais').onclick = () => {
+  const t = prefs.get('copia', null);
+  $('mLista').textContent = nomeLista(); $('bApagarLista').hidden = atual === PRINCIPAL;
+  $('mInfo').textContent = `As listas ficam gravadas neste iPad, dentro desta app. ${t ? 'Última cópia em Excel: ' + new Date(t).toLocaleDateString('pt-PT') + '.' : 'Ainda não fizeste uma cópia em Excel nesta versão.'} Versão ${VERSAO}.`;
+  $('dMais').showModal();
+};
+
+/* ───────────── Análise da lista ───────────── */
+const TIPOS = [['Land', 'Terrenos'], ['Creature', 'Criaturas'], ['Planeswalker', 'Planeswalkers'], ['Battle', 'Batalhas'], ['Instant', 'Mágicas instantâneas'], ['Sorcery', 'Feitiços'], ['Artifact', 'Artefactos'], ['Enchantment', 'Encantamentos']];
+function analisa(l) {
+  const r = { total: 0, fichas: 0, semTipo: 0, valor: 0, somaVm: 0, naoTerr: 0, curva: Array(8).fill(0), tipos: {}, cores: {} };
+  for (const c of l) {
+    r.valor += (precoDe(c) ?? 0) * c.qtd;
+    const t = (c.tipo || '').split(' // ')[0];
+    if (/\bToken\b/.test(t)) { r.fichas += c.qtd; continue; }
+    r.total += c.qtd;
+    if (!t) { r.semTipo += c.qtd; continue; }
+    const nome = TIPOS.find(([k]) => new RegExp(`\\b${k}\\b`).test(t))?.[1] || 'Outras';
+    r.tipos[nome] = (r.tipos[nome] || 0) + c.qtd;
+    if (nome === 'Terrenos') continue;
+    r.naoTerr += c.qtd; r.somaVm += (c.vm || 0) * c.qtd;
+    r.curva[Math.min(7, Math.floor(c.vm || 0))] += c.qtd;
+    for (const k of c.cores ? [...c.cores] : ['-']) r.cores[k] = (r.cores[k] || 0) + c.qtd;
+  }
+  return r;
+}
+$('bAnalise').onclick = () => {
+  const l = cartasDe(), r = analisa(l), num = (v, t) => el('div', {}, el('b', {}, v), el('span', {}, t));
+  $('aTit').textContent = nomeLista();
+  const barras = o => { const m = Math.max(1, ...o.map(x => x[1])); return el('div', { class: 'barras' }, ...o.flatMap(([t, n]) => [el('span', {}, t), el('i', { style: `width:${n / m * 100}%` }), el('b', {}, String(n))])); };
+  const mc = Math.max(1, ...r.curva), avisos = [];
+  if (r.fichas) avisos.push(`${r.fichas === 1 ? '1 ficha (token)' : r.fichas + ' fichas (tokens)'} à parte, sem contar para o total.`);
+  if (r.semTipo) avisos.push(`Faltam os dados de ${r.semTipo} ${r.semTipo === 1 ? 'carta' : 'cartas'}. Abre a app com internet para os ir buscar.`);
+  $('aCorpo').replaceChildren(...(l.length ? [
+    el('div', { class: 'numeros' }, num(String(r.total), 'cartas'), num(String(r.tipos.Terrenos || 0), 'terrenos'),
+      num(r.naoTerr ? (r.somaVm / r.naoTerr).toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—', 'valor de mana médio, sem terrenos'), num(euro(r.valor), 'valor')),
+    el('h3', {}, 'Cartas por valor de mana, sem terrenos'),
+    el('div', { class: 'curva' }, ...r.curva.map((n, i) => el('div', {}, el('b', {}, String(n)), el('i', { style: `height:${n / mc * 96}px` }), el('span', {}, i === 7 ? '7+' : String(i))))),
+    el('div', { class: 'duas' },
+      el('section', {}, el('h3', {}, 'Tipos'), barras([...TIPOS.map(t => t[1]), 'Outras'].filter(t => r.tipos[t]).map(t => [t, r.tipos[t]]))),
+      el('section', {}, el('h3', {}, 'Cores, sem terrenos'), barras([...'WUBRG-'].filter(k => r.cores[k]).map(k => [CORES[k] || 'Incolor', r.cores[k]])))),
+    ...avisos.map(t => el('p', { class: 'nota' }, t)),
+  ] : [el('p', {}, 'Esta lista ainda não tem cartas.')]));
+  $('dAnalise').showModal();
 };
 
 /* ───────────── Interpretar o texto lido ───────────── */
@@ -545,7 +771,7 @@ async function inicia() {
     $('inicio').hidden = true;
     carregaColecoes().catch(() => {});
     await preparaLeitor();
-    ligada = true; $('leitura').textContent = '';
+    ligada = true; mostraLeitura('');
     try { wakelock = await navigator.wakeLock?.request('screen'); } catch { /* opcional */ }
     navigator.storage?.persist?.().catch(() => {});
     ciclo(++volta);
@@ -699,7 +925,7 @@ async function trata(l, mi) {
   if (RARID[l.rar] && s.rarity !== RARID[l.rar] && n < 4) return;
   aceita(k, mi, junta(dadosDe(s), { foil, lang: l.lang }));
 }
-function mostraLeitura(t) { $('leitura').textContent = t; }
+function mostraLeitura(t) { $('leitura').textContent = t || (ligada && listas.size > 1 ? 'A juntar a ' + nomeLista() : ''); }
 let ultima = null;
 function aceita(k, mi, c) {
   presa = { k, mi, fora: 0, vista: Date.now() }; votos = [];
@@ -710,7 +936,7 @@ function aceita(k, mi, c) {
 function mostraAviso(c) {
   $('avImg').src = c.img || 'data:,'; $('avNome').textContent = c.nome;
   const p = precoDe(c);
-  $('avTxt').textContent = `${c.set} ${c.num}${c.foil ? ' foil' : ''}, ${p == null ? 'sem preço' : euro(p)}. ` + (c.qtd > 1 ? `Já tens ${c.qtd}.` : 'Primeira cópia.');
+  $('avTxt').textContent = `${c.set} ${c.num}${c.foil ? ' foil' : ''}, ${p == null ? 'sem preço' : euro(p)}. ` + (c.qtd > 1 ? `Já tens ${c.qtd}` : 'Primeira cópia') + (listas.size > 1 ? ` em ${nomeLista(listaDe(c))}.` : '.');
   $('aviso').hidden = false;
   clearTimeout(mostraAviso.t); mostraAviso.t = setTimeout(() => { $('aviso').hidden = true; }, 9000);
 }
@@ -726,8 +952,16 @@ $('bRep').onclick = e => { soRep = !soRep; e.currentTarget.setAttribute('aria-pr
 $('mais').onclick = () => { limite += 150; desenha(); };
 
 (async () => {
-  try { await bd.abrir(); for (const c of await bd.todas()) cartas.set(c.chave, c); }
-  catch { estado('Este browser não deixa guardar dados (modo privado?). A lista perde-se ao fechar.'); }
+  try {
+    await bd.abrir();
+    for (const l of (await bd.listas()).sort((a, b) => a.criada - b.criada)) listas.set(l.id, l);
+    for (const c of await bd.todas()) {
+      cartas.set(c.chave, c);
+      if (!listas.has(listaDe(c))) listas.set(c.lista, { id: c.lista, nome: `Lista recuperada ${listas.size}`, criada: Date.now() });
+    }
+    navigator.storage?.persist?.().catch(() => {});
+  } catch { estado('Não consegui abrir as listas gravadas. Fecha a app e volta a abri-la antes de juntares cartas.'); }
+  if (listas.has(prefs.get('lista'))) atual = prefs.get('lista');
   desenha();
   if (cartas.size) atualizaPrecos();
 })();

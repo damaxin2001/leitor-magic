@@ -111,6 +111,32 @@ a{color:var(--acao);font-weight:600}
 #achados button{border:0;background:none;padding:0;text-align:left;font-size:14px;line-height:1.25}
 #achados img{width:100%;aspect-ratio:63/88;border-radius:6px;background:var(--campo);display:block;margin-bottom:5px}
 #achados b{font:600 16px/1.2 var(--cond);display:block}
+
+/* Listas, escolha e análise */
+#separadores{display:flex;gap:6px;overflow-x:auto;margin:0 -18px;padding:0 18px 2px;scrollbar-width:none}
+#separadores::-webkit-scrollbar{display:none}
+.sep{flex:none;min-height:44px;border:0;border-radius:8px;background:var(--campo);padding:0 14px;font:600 19px/1 var(--cond)}
+.sep span{margin-left:8px;color:var(--mudo);font-variant-numeric:tabular-nums}
+.sep[aria-pressed=true]{background:var(--lilas);color:var(--noite)}.sep[aria-pressed=true] span{color:#4a3478}
+.sep.nova{background:none;color:var(--acao)}
+.outras{display:block;font-size:14px;color:var(--mudo)}
+.carta.sel{background:light-dark(#efe8fc,#2b1d47)}
+.visto{flex:none;width:26px;height:26px;border:2px solid var(--mudo);border-radius:6px;display:grid;place-items:center;font-weight:600}
+.sel .visto{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#barraEsc{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 18px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--linha);background:var(--campo)}
+#barraEsc b{margin-right:auto}
+button:disabled{opacity:.45;cursor:default}
+dialog h3{font:600 19px/1.2 var(--cond);margin:20px 0 8px}
+.menu{display:flex;gap:8px;flex-wrap:wrap}
+.nota{margin-top:14px;color:var(--mudo);font-size:15px}
+.numeros{display:flex;gap:12px 28px;flex-wrap:wrap}
+.numeros b{display:block;font:700 28px/1.1 var(--cond)}.numeros span{font-size:14px;color:var(--mudo)}
+.curva{display:grid;grid-template-columns:repeat(8,1fr);gap:8px;align-items:end;text-align:center}
+.curva i{display:block;background:light-dark(#7d5fc0,#a98bea);border-radius:4px 4px 0 0;margin-top:4px}
+.curva span{display:block;border-top:1px solid var(--linha);padding-top:4px;color:var(--mudo)}
+.duas{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:0 28px}
+.barras{display:grid;grid-template-columns:auto minmax(40px,1fr) auto;gap:6px 10px;align-items:center;font-size:15px}
+.barras i{display:block;height:12px;background:light-dark(#7d5fc0,#a98bea);border-radius:0 4px 4px 0}
 </style>
 </head>
 <body>
@@ -157,6 +183,7 @@ a{color:var(--acao);font-weight:600}
 
   <main id="lista">
     <div id="topo">
+      <nav id="separadores" aria-label="Listas"></nav>
       <div id="resumo">
         <div><b id="tCartas">0</b><span>cartas</span></div>
         <div><b id="tDif">0</b><span>diferentes</span></div>
@@ -175,13 +202,15 @@ a{color:var(--acao);font-weight:600}
       <div class="linha">
         <button class="btn cheio" id="bExcel">Excel</button>
         <button class="btn" id="bManual">Juntar à mão</button>
-        <button class="btn" id="bPrecos">Atualizar preços</button>
-        <button class="btn" id="bImportar">Importar</button>
+        <button class="btn" id="bAnalise">Análise</button>
+        <button class="btn" id="bEscolher" aria-pressed="false">Escolher</button>
+        <button class="btn" id="bMais">Mais</button>
         <input type="file" id="ficheiro" accept=".xlsx,.csv" hidden>
       </div>
       <p id="estado" role="status" hidden></p>
     </div>
     <div id="rolar"><div id="linhas"></div><button class="btn" id="mais" hidden>Mostrar mais</button></div>
+    <div id="barraEsc" hidden><b id="eTxt"></b><button class="btn" id="eTudo">Todas</button><button class="btn" id="eCopiar">Copiar para…</button><button class="btn cheio" id="eMover">Mover para…</button></div>
   </main>
 </div>
 
@@ -193,8 +222,21 @@ a{color:var(--acao);font-weight:600}
   <p id="mEstado" role="status" style="margin-top:12px"></p><div id="achados"></div>
   <div class="pe"><button class="btn" data-fecha>Fechar</button></div></dialog>
 
+<dialog id="dMais"><h2>Mais</h2>
+  <div class="menu"><button class="btn" id="bPrecos">Atualizar preços</button><button class="btn" id="bImportar">Importar Excel ou CSV</button></div>
+  <h3>Lista aberta: <span id="mLista"></span></h3>
+  <div class="menu"><button class="btn" id="bNome">Mudar o nome</button><button class="btn perigo" id="bApagarLista">Apagar esta lista</button></div>
+  <p class="nota" id="mInfo"></p>
+  <div class="pe"><button class="btn" data-fecha>Fechar</button></div></dialog>
+
+<dialog id="dNome"><h2 id="nTit"></h2><form id="nForm"><input id="nTxt" maxlength="31" aria-label="Nome da lista" autocomplete="off" style="width:100%">
+  <p id="nErro" role="status" style="color:var(--acao);margin-top:8px"></p>
+  <div class="pe"><button type="button" class="btn" data-fecha>Cancelar</button><button class="btn cheio">Guardar</button></div></form></dialog>
+
+<dialog id="dAnalise"><h2 id="aTit"></h2><div id="aCorpo"></div><div class="pe"><button class="btn" data-fecha>Fechar</button></div></dialog>
+
 <dialog id="dGeral"><h2 id="gTit"></h2><p id="gTxt"></p><div class="pe" id="gPe"></div></dialog>
 
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
